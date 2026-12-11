@@ -366,6 +366,7 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .heading-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
 }
 
@@ -2480,6 +2481,61 @@ tfoot {
 
 .settings-modal {
   width: min(100%, 620px);
+}
+
+.work-entry-dialog {
+  width: min(calc(100% - 24px), 670px);
+  border: 0;
+  color: inherit;
+}
+
+.work-entry-dialog::backdrop {
+  background: #172d35a6;
+  backdrop-filter: blur(3px);
+}
+
+.paste-work-list {
+  list-style: none;
+  padding: 0;
+  margin: 16px 0 0;
+  display: grid;
+  gap: 10px;
+}
+
+.paste-work-selection {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.paste-work-list li {
+  padding: 10px 0;
+  border-top: 1px solid #edf1f3;
+}
+
+.paste-work-fields {
+  border: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  padding: 0;
+  margin: 8px 0 0 23px;
+  min-width: 0;
+}
+
+[data-theme='dark'] .paste-work-list li {
+  border-top-color: #1e2c37;
+}
+
+.work-entry-dialog button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.entry-form-actions {
+  flex-wrap: wrap;
 }
 
 .modal-heading {

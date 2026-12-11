@@ -12,6 +12,26 @@ import {
 } from 'lucide-react';
 import { ReleaseNotesModal } from './ReleaseNotesModal';
 import { StickyNotepad } from './StickyNotepad';
+import { PasteWorkDialog } from './PasteWorkDialog';
+import { BulkEditDialog, type BulkChanges } from './BulkEditDialog';
+import type { WorkEntryMode } from './parseWorkDescription';
+
+type InlineField = 'hours' | 'reference' | 'activity';
+
+function inlineChanges(entry: WorkEntry, field: InlineField, value: string) {
+  if (field === 'hours') {
+    const hours = Number(value);
+    return { hours: Number.isFinite(hours) && hours >= 0 ? Math.round(Math.min(24, hours) * 100) / 100 : entry.hours };
+  }
+  if (field === 'reference') return { reference: value.trim() };
+  return { activity: value.trim() || entry.activity };
+}
+
+function matchesWorkQuery(entry: WorkEntry, query: string) {
+  if (!query) return true;
+  return [entry.reference, entry.activity, entry.workDone, entry.module, entry.type, entry.taskCategory, entry.appRemarks]
+    .some(value => String(value || '').toLowerCase().includes(query));
+}
 
 export type WorkOutcome =
   | ''
@@ -638,6 +658,8 @@ function App() {
   const [moduleFilter, setModuleFilter] = useState('All modules');
   const [typeFilter, setTypeFilter] = useState('All types');
   const [showForm, setShowForm] = useState(false);
+  const [showPasteWork, setShowPasteWork] = useState(false);
+  const [bulkEditIds, setBulkEditIds] = useState<string[] | null>(null);
   const [editing, setEditing] = useState<WorkEntry | null>(null);
   const [notice, setNotice] = useState('');
   const [showSettings, setShowSettings] = useState(false);
@@ -783,7 +805,7 @@ function App() {
   };
 
   const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set());
-  const [inlineEditingCell, setInlineEditingCell] = useState<{ id: string; field: 'hours' | 'reference' | 'activity'; value: string } | null>(null);
+  const [inlineEditingCell, setInlineEditingCell] = useState<{ id: string; field: InlineField; value: string } | null>(null);
   const [installPrompt, setInstallPrompt] = useState<any>(null);
 
   useEffect(() => {
@@ -932,44 +954,72 @@ function App() {
     setNotice(nextLocked ? `Locked row against edits & deletes.` : `Unlocked row.`);
   };
 
-  const isCancellingInlineRef = useRef(false);
+  const finishedInlineInput = useRef<HTMLElement | null>(null);
 
-  const cancelInlineEdit = () => {
-    isCancellingInlineRef.current = true;
-    setInlineEditingCell(null);
-  };
-
-  const saveInlineEdit = (id: string, field: 'hours' | 'reference' | 'activity', value: string) => {
-    if (isCancellingInlineRef.current) {
-      isCancellingInlineRef.current = false;
-      return;
-    }
+  const saveInlineEdit = (id: string, field: InlineField, value: string) => {
     const target = entries.find(e => e.id === id);
     if (!target || isEntryLocked(target)) {
       setNotice(target && isDayLocked(target.date) ? 'Cannot edit: this day is locked against unexpected changes.' : 'Cannot edit a locked row.');
       setInlineEditingCell(null);
       return;
     }
-    setEntries(old =>
-      old.map(e => {
-        if (e.id !== id) return e;
-        if (field === 'hours') {
-          const num = value === '' ? 0 : Number(value);
-          const safeNum = Number.isFinite(num) && num >= 0 ? Math.round(Math.min(24, num) * 100) / 100 : e.hours;
-          return { ...e, hours: safeNum, updatedAt: new Date().toISOString() };
-        }
-        if (field === 'reference') {
-          return { ...e, reference: value.trim(), updatedAt: new Date().toISOString() };
-        }
-        if (field === 'activity') {
-          const trimmed = value.trim();
-          return { ...e, activity: trimmed || e.activity, updatedAt: new Date().toISOString() };
-        }
-        return e;
-      })
-    );
+    const updatedAt = new Date().toISOString();
+    setEntries(old => old.map(entry =>
+      entry.id === id ? { ...entry, ...inlineChanges(entry, field, value), updatedAt } : entry
+    ));
     setInlineEditingCell(null);
     setNotice('Updated.');
+  };
+
+  const handleInlineBlur = (event: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if (!inlineEditingCell || finishedInlineInput.current === event.currentTarget) return;
+    const { id, field } = inlineEditingCell;
+    saveInlineEdit(id, field, event.currentTarget.value);
+  };
+
+  const handleInlineKeyDown = (event: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    if (!inlineEditingCell || event.nativeEvent.isComposing) return;
+    const { id, field } = inlineEditingCell;
+    const input = event.currentTarget;
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      finishedInlineInput.current = input;
+      setInlineEditingCell(null);
+      return;
+    }
+
+    if (event.key === 'Enter' && (field !== 'activity' || event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      finishedInlineInput.current = input;
+      saveInlineEdit(id, field, input.value);
+      return;
+    }
+
+    if (event.key !== 'Tab' || event.ctrlKey || event.altKey || event.metaKey) return;
+    const table = input.closest('table');
+    const cell = input.closest('td');
+    if (!table || !cell) return;
+    const cells = Array.from(table.querySelectorAll<HTMLTableCellElement>('td[data-inline-field]'));
+    const index = cells.indexOf(cell);
+    const current = entries.find(item => item.id === id);
+    if (index < 0 || !current) return;
+    const updated = { ...current, ...inlineChanges(current, field, input.value) };
+    const staysVisible = matchesWorkQuery(updated, query.trim().toLowerCase());
+    const candidates = event.shiftKey ? cells.slice(0, index).reverse() : cells.slice(index + 1);
+    const next = candidates.find(candidate => staysVisible || candidate.dataset.entryId !== id);
+    const nextField = next?.dataset.inlineField as InlineField | undefined;
+    const entry = entries.find(item => item.id === next?.dataset.entryId);
+    if (!nextField || !entry || isEntryLocked(entry)) return;
+
+    event.preventDefault();
+    finishedInlineInput.current = input;
+    saveInlineEdit(id, field, input.value);
+    setInlineEditingCell({
+      id: entry.id,
+      field: nextField,
+      value: nextField === 'hours' ? (entry.hours ? String(entry.hours) : '') : entry[nextField],
+    });
   };
 
   const [moduleDraft, setModuleDraft] = useState('');
@@ -1036,7 +1086,7 @@ function App() {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (inlineEditingCell) {
-          cancelInlineEdit();
+          setInlineEditingCell(null);
         } else if (activeOutcomeMenuId) {
           setActiveOutcomeMenuId(null);
         } else if (activeMoreMenuId) {
@@ -1167,27 +1217,18 @@ function App() {
     const source = view === 'day' ? entries.filter(e => e.date === selectedDate) : monthEntries;
     const q = query.trim().toLowerCase();
     return source.filter(e => {
-      const matchesQuery =
-        !q ||
-        [
-          String(e.reference || ''),
-          String(e.activity || ''),
-          String(e.workDone || ''),
-          String(e.module || ''),
-          String(e.type || ''),
-          String(e.taskCategory || ''),
-          String(e.appRemarks || ''),
-        ].some(v => v.toLowerCase().includes(q));
-
       const matchesTask = taskFilter === 'All tasks' || e.taskCategory === taskFilter;
       const matchesOutcome = outcomeFilter === 'All outcomes' || e.workDone === outcomeFilter;
       const matchesModule =
         moduleFilter === 'All modules' ||
         (moduleFilter === '(Blank)' ? !e.module : e.module === moduleFilter);
       const matchesType = typeFilter === 'All types' || e.type === typeFilter;
-      return matchesQuery && matchesTask && matchesOutcome && matchesModule && matchesType;
+      return matchesWorkQuery(e, q) && matchesTask && matchesOutcome && matchesModule && matchesType;
     });
   }, [entries, selectedDate, view, monthEntries, query, taskFilter, outcomeFilter, moduleFilter, typeFilter]);
+
+  const bulkEditEntries = entries.filter(entry => bulkEditIds?.includes(entry.id));
+  const bulkEditableCount = bulkEditEntries.filter(entry => !isEntryLocked(entry)).length;
 
   const dayEntries = entries.filter(e => e.date === selectedDate);
   const totalHours = dayEntries.reduce((sum, e) => sum + Number(e.hours || 0), 0);
@@ -1314,11 +1355,11 @@ function App() {
     setShowForm(true);
   };
 
-  const batchAddEntriesFromNotes = (
-    items: Array<{ activity: string; reference?: string }>,
-    mode: 'completed' | 'tomorrow'
+  const addWorkEntries = (
+    items: Array<{ activity: string; reference?: string; mode: WorkEntryMode; hours?: string; type?: WorkType }>,
+    module: string
   ) => {
-    if (items.length === 0) return;
+    if (items.length === 0) return false;
     if (isDayLocked(selectedDate)) {
       if (
         window.confirm(
@@ -1327,20 +1368,19 @@ function App() {
       ) {
         toggleLockDay(selectedDate);
       } else {
-        return;
+        return false;
       }
     }
     const now = new Date().toISOString();
-    const defaultMod = modules[0] || companyModules[0];
     const created: WorkEntry[] = items.map(item => ({
       id: makeId(),
       date: selectedDate,
-      taskCategory: mode === 'completed' ? "A Today's Work" : "B Tomorrow's Plan",
-      module: defaultMod,
+      taskCategory: item.mode === 'tomorrow' ? "B Tomorrow's Plan" : "A Today's Work",
+      module,
       activity: item.activity.trim() || 'Untitled task',
-      workDone: mode === 'completed' ? 'A Completed' : '',
-      hours: 0,
-      type: '',
+      workDone: item.mode === 'completed' ? 'A Completed' : item.mode === 'in-progress' ? 'B In Progress' : '',
+      hours: Number(item.hours || 0),
+      type: item.type ?? '',
       reference: (item.reference || '').trim(),
       appRemarks: '',
       createdAt: now,
@@ -1348,10 +1388,18 @@ function App() {
     }));
 
     setEntries(old => [...old, ...created]);
+    return true;
+  };
+
+  const batchAddEntriesFromNotes = (
+    items: Array<{ activity: string; reference?: string }>,
+    mode: 'completed' | 'tomorrow'
+  ) => {
+    if (!addWorkEntries(items.map(item => ({ ...item, mode })), modules[0] || companyModules[0])) return;
     setNotice(
       mode === 'completed'
-        ? `Added ${created.length} completed ${created.length === 1 ? 'task' : 'tasks'} to ${formatSheetDate(selectedDate)}!`
-        : `Added ${created.length} ${created.length === 1 ? 'item' : 'items'} to Tomorrow's Plan (${formatSheetDate(selectedDate)})!`
+        ? `Added ${items.length} completed ${items.length === 1 ? 'task' : 'tasks'} to ${formatSheetDate(selectedDate)}!`
+        : `Added ${items.length} ${items.length === 1 ? 'item' : 'items'} to Tomorrow's Plan (${formatSheetDate(selectedDate)})!`
     );
   };
 
@@ -1497,6 +1545,7 @@ function App() {
   };
 
   const handleActivityKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.ctrlKey || e.metaKey || e.nativeEvent.isComposing) return;
     // When Enter is pressed on a line starting with a bullet, automatically continue the bullet on the next line
     if (e.key === 'Enter') {
       const textarea = e.currentTarget;
@@ -1531,6 +1580,8 @@ function App() {
 
   const saveEntry = (event: React.FormEvent) => {
     event.preventDefault();
+    const submitter = (event.nativeEvent as SubmitEvent).submitter;
+    const addAnother = !editing && submitter?.getAttribute('value') === 'add-another';
     const cleanActivity = form.activity.trim();
     if (!cleanActivity) {
       setNotice('Please enter an activity description.');
@@ -1541,6 +1592,11 @@ function App() {
     if (!Number.isFinite(rawHours) || rawHours < 0 || rawHours > 24) {
       setNotice('Hours must be between 0 and 24.');
       return;
+    }
+
+    if (isDayLocked(form.date)) {
+      if (!window.confirm(`Day ${formatSheetDate(form.date)} is locked. Unlock it to save this entry?`)) return;
+      toggleLockDay(form.date);
     }
 
     const now = new Date().toISOString();
@@ -1589,6 +1645,11 @@ function App() {
     }
 
     setSelectedDate(form.date);
+    if (addAnother) {
+      setForm(current => ({ ...current, activity: '', hours: '', appRemarks: '' }));
+      activityTextareaRef.current?.focus();
+      return;
+    }
     setShowForm(false);
     setEditing(null);
   };
@@ -1638,6 +1699,18 @@ function App() {
       });
       setNotice(`Deleted ${visibleSelected.length} entries.`);
     }
+  };
+
+  const saveBulkEdits = (changes: BulkChanges) => {
+    const targets = new Set(bulkEditEntries.filter(entry => !isEntryLocked(entry)).map(entry => entry.id));
+    if (!targets.size) return;
+    const updatedAt = new Date().toISOString();
+    const patch = changes.reference === undefined ? changes : { ...changes, reference: changes.reference.trim() };
+    setEntries(current => current.map(entry => targets.has(entry.id) && !isEntryLocked(entry)
+      ? { ...entry, ...patch, updatedAt }
+      : entry));
+    setBulkEditIds(null);
+    setNotice(`Updated ${targets.size} ${targets.size === 1 ? 'entry' : 'entries'}.`);
   };
 
   const copyEntryToDate = (entry: WorkEntry) => {
@@ -2378,6 +2451,9 @@ function App() {
                 <span>Copy for Google Sheet</span>
                 <span className="count-pill">{visibleEntries.length}</span>
               </button>
+              <button className="secondary-button" onClick={() => setShowPasteWork(true)}>
+                <ListPlus size={17} /> Paste work description
+              </button>
               <button className="primary-button" onClick={openNew}>
                 <Plus size={18} /> Add work entry
               </button>
@@ -2667,6 +2743,13 @@ function App() {
                       >
                         <ClipboardCopy size={15} />
                         <span>Copy Selected ({visibleSelectedList.length})</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="secondary-button small-action-btn"
+                        onClick={() => setBulkEditIds(visibleSelectedList.map(entry => entry.id))}
+                      >
+                        <Pencil size={15} /> Edit selected ({visibleSelectedList.length})
                       </button>
                       <button
                         className="secondary-button danger-button small-action-btn"
@@ -3026,29 +3109,23 @@ function App() {
                                     </td>
                                   )}
 
-                                  <td className="activity-cell">
+                                  <td className="activity-cell" data-inline-field={isLocked ? undefined : 'activity'} data-entry-id={entry.id}>
                                     {isEditingActivity ? (
                                       <div className="inline-activity-editor" onClick={e => e.stopPropagation()}>
                                         <textarea
                                           autoFocus
                                           rows={3}
+                                          aria-label="Edit activity"
                                           className="inline-cell-input inline-activity-input"
                                           value={inlineEditingCell.value}
                                           onChange={e =>
                                             setInlineEditingCell({ ...inlineEditingCell, value: e.target.value })
                                           }
-                                          onKeyDown={e => {
-                                            if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) {
-                                              saveInlineEdit(entry.id, 'activity', inlineEditingCell.value);
-                                            } else if (e.key === 'Escape') {
-                                              e.stopPropagation();
-                                              cancelInlineEdit();
-                                            }
-                                          }}
-                                          onBlur={() => saveInlineEdit(entry.id, 'activity', inlineEditingCell.value)}
+                                          onKeyDown={handleInlineKeyDown}
+                                          onBlur={handleInlineBlur}
                                         />
                                         <div className="inline-activity-hints">
-                                          <span>Ctrl+Enter or click outside to save · Esc to cancel</span>
+                                          <span>Tab to save and move. Esc to cancel.</span>
                                         </div>
                                       </div>
                                     ) : (
@@ -3173,6 +3250,8 @@ function App() {
 
                                   {visibleColumns.hours && (
                                     <td
+                                      data-inline-field={isLocked ? undefined : 'hours'}
+                                      data-entry-id={entry.id}
                                       className={`editable-cell ${isLocked ? 'locked-cell' : ''}`}
                                       title={isLocked ? (isDayLevelLocked ? "Day is locked against edits" : "Row is locked") : "Click to fast-edit hours"}
                                       onClick={() => {
@@ -3189,6 +3268,7 @@ function App() {
                                         <input
                                           autoFocus
                                           type="number"
+                                          aria-label="Edit hours"
                                           min="0"
                                           max="24"
                                           step="0.01"
@@ -3198,15 +3278,8 @@ function App() {
                                           onChange={e =>
                                             setInlineEditingCell({ ...inlineEditingCell, value: e.target.value })
                                           }
-                                          onKeyDown={e => {
-                                            if (e.key === 'Enter') {
-                                              saveInlineEdit(entry.id, 'hours', inlineEditingCell.value);
-                                            } else if (e.key === 'Escape') {
-                                              e.stopPropagation();
-                                              cancelInlineEdit();
-                                            }
-                                          }}
-                                          onBlur={() => saveInlineEdit(entry.id, 'hours', inlineEditingCell.value)}
+                                          onKeyDown={handleInlineKeyDown}
+                                          onBlur={handleInlineBlur}
                                         />
                                       ) : entry.hours && Number(entry.hours) > 0 ? (
                                         <>
@@ -3231,6 +3304,8 @@ function App() {
 
                                   {visibleColumns.reference && (
                                     <td
+                                      data-inline-field={isLocked ? undefined : 'reference'}
+                                      data-entry-id={entry.id}
                                       className={`editable-cell ${isLocked ? 'locked-cell' : ''}`}
                                       title={isLocked ? (isDayLevelLocked ? "Day is locked against edits" : "Row is locked") : "Click to fast-edit ticket reference"}
                                       onClick={() => {
@@ -3247,21 +3322,15 @@ function App() {
                                         <input
                                           autoFocus
                                           type="text"
+                                          aria-label="Edit ticket / reference"
                                           className="inline-cell-input ref-inline-input"
                                           value={inlineEditingCell.value}
                                           onClick={e => e.stopPropagation()}
                                           onChange={e =>
                                             setInlineEditingCell({ ...inlineEditingCell, value: e.target.value })
                                           }
-                                          onKeyDown={e => {
-                                            if (e.key === 'Enter') {
-                                              saveInlineEdit(entry.id, 'reference', inlineEditingCell.value);
-                                            } else if (e.key === 'Escape') {
-                                              e.stopPropagation();
-                                              cancelInlineEdit();
-                                            }
-                                          }}
-                                          onBlur={() => saveInlineEdit(entry.id, 'reference', inlineEditingCell.value)}
+                                          onKeyDown={handleInlineKeyDown}
+                                          onBlur={handleInlineBlur}
                                         />
                                       ) : entry.reference ? (
                                         <div className="reference-tag">{entry.reference}</div>
@@ -3516,6 +3585,32 @@ function App() {
         </div>
       </main>
 
+      {showPasteWork && (
+        <PasteWorkDialog
+          dateLabel={formatSheetDate(selectedDate)}
+          modules={modules}
+          workTypes={workTypes}
+          onClose={() => setShowPasteWork(false)}
+          onSave={(drafts, module) => {
+            if (!addWorkEntries(drafts, module)) return false;
+            setNotice(`Added ${drafts.length} work ${drafts.length === 1 ? 'entry' : 'entries'} to ${formatSheetDate(selectedDate)}!`);
+            return true;
+          }}
+        />
+      )}
+
+      {bulkEditIds && (
+        <BulkEditDialog
+          modules={modules}
+          outcomes={outcomeOptions}
+          workTypes={workTypes}
+          editableCount={bulkEditableCount}
+          lockedCount={bulkEditEntries.length - bulkEditableCount}
+          onClose={() => setBulkEditIds(null)}
+          onSave={saveBulkEdits}
+        />
+      )}
+
       {/* ADD / EDIT MODAL */}
       {showForm && (
         <div
@@ -3550,7 +3645,12 @@ function App() {
                 <X size={18} />
               </button>
             </div>
-            <form onSubmit={saveEntry}>
+            <form onSubmit={saveEntry} onKeyDown={event => {
+              if (event.key === 'Enter' && (event.ctrlKey || event.metaKey) && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.currentTarget.requestSubmit();
+              }
+            }}>
               <div className="form-grid">
                 <label className="field">
                   <span>
@@ -3753,7 +3853,7 @@ function App() {
                 </label>
               </div>
 
-              <div className="modal-actions">
+              <div className="modal-actions entry-form-actions">
                 <button
                   type="button"
                   className="secondary-button"
@@ -3767,6 +3867,11 @@ function App() {
                 <button type="submit" className="primary-button">
                   <Check size={17} /> {editing ? 'Save changes' : 'Save entry'}
                 </button>
+                {!editing && (
+                  <button type="submit" value="add-another" className="secondary-button">
+                    <Plus size={17} /> Save and add another
+                  </button>
+                )}
               </div>
             </form>
           </section>
